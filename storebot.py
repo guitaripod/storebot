@@ -116,6 +116,13 @@ CURRENCY_SYMBOLS = {
 MONEY_EVENT_TYPES = {"INITIAL_PURCHASE", "RENEWAL", "NON_RENEWING_PURCHASE"}
 
 RATING_COUNTRIES = 25
+RATING_WORKERS = 8
+RATING_STORE_SECONDS = 2 * 3600
+RATING_STORES = {"mac": "desktopSoftware", "tv": "tvSoftware"}
+VERSION_STORES = {"IOS": "ios", "MAC_OS": "mac", "TV_OS": "tv", "VISION_OS": "vision"}
+VERSION_LIST_SECONDS = 1800
+VERSION_READS_PER_POLL = 120
+VERSION_READS_AT_ONCE = 8
 
 TERRITORY_ALPHA2 = {
     "AFG": "af", "AGO": "ao", "AIA": "ai", "ALB": "al", "ARE": "ae",
@@ -264,6 +271,10 @@ class StoreBot:
         self._products_cache = {}
         self._apps_cache = None
         self._last_coverage = 0.0
+        self._last_store_sweep = 0.0
+        self._versions_cache = {}
+        self._version_reviews = {}
+        self._version_reads = 0
         self._feed_entries = []
         self._feed_seen = {}
         self._feed_last_heartbeat = 0.0
@@ -740,35 +751,69 @@ class StoreBot:
         except OSError as e:
             log(f"feed write: {e}", "ERROR")
 
+    def _plain_store(self, app_id):
+        """The platform an app's plain lookup answers for: the iPhone and iPad's
+        store, or the Mac's for an app that is only there."""
+        return (self.state.get("rating_stores") or {}).get(str(app_id), "ios")
+
+    def _rating_key(self, app_id, store=None):
+        """The key an app's ratings on one platform's App Store are kept under.
+        The Mac and Apple TV stores count apart from the store the plain lookup
+        answers for, which keeps the bare App Store id."""
+        apart = store in RATING_STORES and store != self._plain_store(app_id)
+        return f"{app_id}:{store}" if apart else str(app_id)
+
+    def _rating_place(self, key):
+        """The App Store id and the platform behind a rating key."""
+        app_id, _, store = str(key).partition(":")
+        return app_id, store or self._plain_store(app_id)
+
+    @staticmethod
+    def _rating_total(rows):
+        """Storefront rows (country, ratings, average) as one rating: how many,
+        their weighted average and the most rated storefronts first (at most
+        RATING_COUNTRIES)."""
+        merged = {}
+        for country, n, avg in rows:
+            count, stars = merged.get(country, (0, 0.0))
+            merged[country] = (count + n, stars + n * avg)
+        total = sum(n for n, _ in merged.values())
+        ranked = sorted(merged.items(), key=lambda row: (-row[1][0], row[0]))
+        return {
+            "count": total,
+            "average": round(sum(stars for _, stars in merged.values()) / total, 2),
+            "countries": [
+                {"country": country, "count": n, "average": round(stars / n, 2)}
+                for country, (n, stars) in ranked[:RATING_COUNTRIES]
+            ],
+        }
+
     def _ratings_summary(self):
         """Every app's App Store star rating as the public lookup last read it,
-        keyed by App Store id: the ratings of every storefront together, their
-        weighted average and the storefronts with ratings, most first (at most
-        RATING_COUNTRIES), for the app pages of Libra."""
+        keyed by App Store id: the ratings of every storefront and platform
+        together and, under `platforms`, each platform's own (the iPhone and the
+        iPad share one, `ios`), for the pages of Libra."""
         counts = self.state.get("rating_counts") or {}
         avgs = self.state.get("rating_avgs") or {}
-        summary = {}
-        for app_id, territories in counts.items():
-            rows = []
-            for country, n in (territories or {}).items():
-                n = int(n or 0)
-                if n <= 0:
-                    continue
-                avg = float((avgs.get(app_id) or {}).get(country) or 0)
-                rows.append((self._feed_country(country), n, avg))
-            total = sum(n for _, n, _ in rows)
-            if total <= 0:
-                continue
-            rows.sort(key=lambda row: (-row[1], row[0]))
-            summary[str(app_id)] = {
-                "count": total,
-                "average": round(sum(n * avg for _, n, avg in rows) / total, 2),
-                "countries": [
-                    {"country": country, "count": n, "average": round(avg, 2)}
-                    for country, n, avg in rows[:RATING_COUNTRIES]
+        apps = {}
+        for key, territories in counts.items():
+            rows = [
+                (self._feed_country(country), int(n), float((avgs.get(key) or {}).get(country) or 0))
+                for country, n in (territories or {}).items() if int(n or 0) > 0
+            ]
+            if rows:
+                app_id, store = self._rating_place(key)
+                apps.setdefault(app_id, []).append((store, rows))
+        return {
+            app_id: {
+                **self._rating_total([row for _, rows in stores for row in rows]),
+                "platforms": [
+                    {"platform": store, **self._rating_total(rows)}
+                    for store, rows in sorted(stores, key=lambda entry: (-sum(n for _, n, _ in entry[1]), entry[0]))
                 ],
             }
-        return summary
+            for app_id, stores in apps.items()
+        }
 
     def _feed_alive_write(self):
         try:
@@ -880,9 +925,9 @@ class StoreBot:
         if changed:
             self._feed_write()
 
-    def _feed_review(self, app_id, review_id, name, attrs, line, backfilled=False, answered=False):
+    def _feed_review(self, app_id, review_id, name, attrs, line, backfilled=False, answered=False, store=None):
         now = int(time.time() * 1000)
-        return {
+        entry = {
             "id": f"review:{review_id}",
             "kind": "review",
             "at": self._feed_iso_ms(attrs.get("createdDate")),
@@ -903,18 +948,23 @@ class StoreBot:
                 "answered": bool(answered),
             },
         }
+        if store is not None:
+            entry["platform"] = store
+        return entry
 
-    def _feed_rating(self, app_id, name, country, hold, line):
+    def _feed_rating(self, key, name, country, hold, line):
         now = int(time.time() * 1000)
+        app_id, store = self._rating_place(key)
         return {
-            "id": f"rating:{app_id}:{country}:{hold.get('n')}",
+            "id": f"rating:{key}:{country}:{hold.get('n')}",
             "kind": "rating",
             "at": int(float(hold.get("seen_at") or time.time()) * 1000),
             "received_at": now,
             "app": name,
             "project": name,
             "project_id": "",
-            "app_id": str(app_id),
+            "app_id": app_id,
+            "platform": store,
             "country": self._feed_country(country),
             "source": "itunes",
             "text": self._feed_one_line(line),
@@ -1242,6 +1292,107 @@ class StoreBot:
                 fingerprints.pop(old, None)
         return True
 
+    def _app_versions(self, app_id):
+        """An app's App Store versions as (id, platform, created), the newest
+        first, none for an app that is gone, or None when App Store Connect did
+        not answer."""
+        cached = self._versions_cache.get(app_id)
+        if cached and time.time() - cached["at"] < VERSION_LIST_SECONDS:
+            return cached["versions"]
+        try:
+            data = self.asc_get(
+                f"/v1/apps/{app_id}/appStoreVersions?limit=200"
+                "&fields[appStoreVersions]=platform,createdDate")
+        except requests.RequestException as e:
+            if getattr(e.response, "status_code", None) != 404:
+                log(f"versions {app_id}: {e}", "WARN")
+                return None
+            data = {}
+        versions = []
+        for version in data.get("data") or []:
+            attrs = version.get("attributes") or {}
+            store = VERSION_STORES.get(attrs.get("platform"))
+            if store:
+                versions.append((version["id"], store, self._feed_iso_ms(attrs.get("createdDate"))))
+        versions.sort(key=lambda version: -version[2])
+        self._versions_cache[app_id] = {"at": time.time(), "versions": versions}
+        return versions
+
+    def _reviews_known(self, version_id, since):
+        """The ids of a version's reviews when they were read at `since` or
+        later, else None."""
+        cached = self._version_reviews.get(version_id)
+        return cached["ids"] if cached and cached["at"] >= since else None
+
+    def _reviews_of_version(self, version_id, since):
+        """The ids of the reviews written about one version, read at `since` or
+        later, or None when App Store Connect did not answer."""
+        known = self._reviews_known(version_id, since)
+        if known is not None:
+            return known
+        at = time.time()
+        try:
+            data = self.asc_get(
+                f"/v1/appStoreVersions/{version_id}/customerReviews?limit=200&fields[customerReviews]=rating")
+        except requests.RequestException as e:
+            log(f"version reviews {version_id}: {e}", "WARN")
+            return None
+        ids = {review.get("id") for review in data.get("data") or []}
+        self._version_reviews[version_id] = {"at": at, "ids": ids}
+        return ids
+
+    def _review_store(self, app_id, review_id, created, since):
+        """The platform a written review was left on: `ios`, `mac`, `tv` or
+        `vision`. App Store Connect names none on the review itself, but lists
+        the reviews of each version, and a version is of one platform, so the
+        versions made before the review are asked from the newest back, with
+        answers no older than `since`, when the review was first seen. An empty
+        string means no version claims it, None that it is not known yet: App
+        Store Connect did not answer, or this poll has read its share."""
+        versions = self._app_versions(app_id)
+        if versions is None:
+            return None
+        stores = {store for _, store, _ in versions}
+        if len(stores) == 1:
+            return stores.pop()
+        older = [version for version in versions if version[2] <= created]
+        for start in range(0, len(older), VERSION_READS_AT_ONCE):
+            batch = older[start:start + VERSION_READS_AT_ONCE]
+            reads = sum(self._reviews_known(version[0], since) is None for version in batch)
+            if reads and self._version_reads >= VERSION_READS_PER_POLL:
+                return None
+            self._version_reads += reads
+            with ThreadPoolExecutor(VERSION_READS_AT_ONCE) as pool:
+                listed = list(pool.map(lambda version: self._reviews_of_version(version[0], since), batch))
+            for (_, store, _), ids in zip(batch, listed):
+                if ids and review_id in ids:
+                    return store
+            if None in listed:
+                return None
+        return ""
+
+    def _feed_place(self):
+        """Gives every review and rating in the feed that was written before the
+        feed told platforms its own; what this poll cannot settle waits for the
+        next."""
+        stores = self.state.get("rating_stores") or {}
+        changed = False
+        for entry in self._feed_entries:
+            if "platform" in entry or entry.get("kind") not in ("review", "rating"):
+                continue
+            app_id = str(entry.get("app_id") or "")
+            if entry["kind"] == "rating":
+                store = stores.get(app_id)
+            else:
+                store = self._review_store(
+                    app_id, str(entry.get("id") or "").partition(":")[2],
+                    int(entry.get("at") or 0), int(entry.get("received_at") or 0) / 1000)
+            if store is not None:
+                entry["platform"] = store
+                changed = True
+        if changed:
+            self._feed_write()
+
     def _tick_reviews(self):
         """Poll App Store Connect customerReviews and ping every new written
         review at any star level, then sweep storefront rating counts so
@@ -1256,6 +1407,7 @@ class StoreBot:
         if now - self._last_review < self.review_seconds:
             return
         self._last_review = now
+        self._version_reads = 0
         try:
             self._ensure_apps()
         except requests.RequestException as e:
@@ -1307,30 +1459,33 @@ class StoreBot:
             if not fresh:
                 continue
             dirty = True
-            pend = pending.setdefault(app_id, {})
             holds = self.state.setdefault("rating_holds", {})
             for rv in fresh:
                 if not self._claim_review(seen, fingerprints, app_id, rv, now):
                     continue
                 attrs = rv["attributes"]
+                store = self._review_store(
+                    app_id, rv.get("id"), self._feed_iso_ms(attrs.get("createdDate")), now)
+                key = self._rating_key(app_id, store)
+                pend = pending.setdefault(key, {})
                 terr = (attrs.get("territory") or "").upper()
                 rating = attrs.get("rating") or 1
                 banked = pend.get(terr) or [0, 0]
                 pend[terr] = [min(banked[0] + 1, 50), min(banked[1] + rating, 250)]
                 country = TERRITORY_ALPHA2.get(terr, terr.lower())
-                hold = (holds.get(app_id) or {}).get(country)
+                hold = (holds.get(key) or {}).get(country)
                 if hold:
                     hold["stars"] = max(0, hold.get("stars", 0) - 1)
                     hold["star_guess"] = None
                     if hold["stars"] == 0:
-                        holds[app_id].pop(country, None)
-                    if not holds.get(app_id):
-                        holds.pop(app_id, None)
+                        holds[key].pop(country, None)
+                    if not holds.get(key):
+                        holds.pop(key, None)
                     dirty = True
                 line = self._review_line(name, attrs)
                 pings.append(line)
                 feed_entries.append(self._feed_review(
-                    app_id, rv.get("id"), name, attrs, line, answered=self._answered(rv)))
+                    app_id, rv.get("id"), name, attrs, line, answered=self._answered(rv), store=store))
         if seed_needed or history_needed:
             self._feed_emit(seed_entries)
             if not FEED_FILE.exists():
@@ -1346,6 +1501,7 @@ class StoreBot:
             log(f"new reviews: {len(pings)}")
         self._sweep_ratings()
         self._seed_rating_history()
+        self._feed_place()
 
     def _fix_rating_history_times(self):
         """Rating history is not a point event; keep its feed time unknown."""
@@ -1399,6 +1555,53 @@ class StoreBot:
         save_state(self.state)
         log(f"rating history: {len(entries)} apps")
 
+    def _rating_stores_due(self):
+        """The App Stores beside the plain lookup's that this sweep reads too."""
+        now = time.time()
+        if now - self._last_store_sweep < RATING_STORE_SECONDS:
+            return {}
+        self._last_store_sweep = now
+        return RATING_STORES
+
+    @staticmethod
+    def _lookup(ids, country, entity=None):
+        """The public lookup's apps in one storefront, on one platform's App
+        Store when an entity names it, or None when it did not answer."""
+        params = {"id": ids, "country": country}
+        if entity:
+            params["entity"] = entity
+        try:
+            r = requests.get("https://itunes.apple.com/lookup", timeout=30, params=params)
+            r.raise_for_status()
+            return r.json().get("results") or []
+        except (requests.RequestException, ValueError) as e:
+            log(f"ratings lookup {country}{f' {entity}' if entity else ''}: {e}", "WARN")
+            return None
+
+    def _storefront_ratings(self, ids, country, stores):
+        """One storefront's ratings as (App Store id, platform, whether the
+        plain lookup said so, ratings, average), the plain lookup's first and
+        then each store's in `stores`. The lookup answers an entity it does not know as if none was named, so a
+        store that lists the very apps the plain lookup does is not that store
+        and is left out, as is an app whose plain answer is that store's
+        already."""
+        plain = {str(app.get("trackId") or ""): app for app in self._lookup(ids, country) or []}
+        if not plain:
+            return []
+        places = {
+            app_id: "mac" if app.get("kind") == "mac-software" else "ios"
+            for app_id, app in plain.items()
+        }
+        found = [(app_id, places[app_id], True, app) for app_id, app in plain.items()]
+        for store, entity in stores.items():
+            apps = {str(app.get("trackId") or ""): app for app in self._lookup(ids, country, entity) or []}
+            if set(apps) != set(plain):
+                found += [(app_id, store, False, app) for app_id, app in apps.items() if places.get(app_id) != store]
+        return [
+            (app_id, store, told, app.get("userRatingCount") or 0, app.get("averageUserRating") or 0.0)
+            for app_id, store, told, app in found
+        ]
+
     def _sweep_ratings(self):
         """Diff per-storefront userRatingCount against a high-water baseline
         and ping stars-only ratings: the count delta minus the written
@@ -1420,70 +1623,71 @@ class StoreBot:
         at the persisted count could replay history if that count lagged a
         wobble peak. Migration therefore seeds each watermark provisionally:
         one sweep confirms the seed with an unchanged read before any higher
-        read may ping."""
+        read may ping.
+
+        An app's Mac and Apple TV ratings are counted apart from the iPhone and
+        iPad's, which the plain lookup answers for, so those two stores are swept
+        beside it every RATING_STORE_SECONDS, each platform on its own baseline."""
         apps = self._apps_cache["apps"]
         if not apps:
             return
         ids = ",".join(a["id"] for a in apps)
-        names = {a["id"]: a["attributes"].get("name", "?") for a in apps}
+        titles = {a["id"]: a["attributes"].get("name", "?") for a in apps}
+        names = {
+            f"{app_id}{suffix}": title for app_id, title in titles.items()
+            for suffix in ("", *(f":{store}" for store in RATING_STORES))
+        }
+        stores = self._rating_stores_due()
         counts = self.state.setdefault("rating_counts", {})
         avgs = self.state.setdefault("rating_avgs", {})
         highs = self.state.setdefault("rating_highs", {})
         pend_all = self.state.setdefault("review_pending", {})
         holds = self.state.setdefault("rating_holds", {})
+        plain_stores = self.state.setdefault("rating_stores", {})
         hold_seconds = max(self.review_seconds * 2 + 300, 3600)
         terr_of = {v: k for k, v in TERRITORY_ALPHA2.items()}
         dirty = False
         pings = []
         feed_entries = []
-        def lookup(country):
-            try:
-                r = requests.get("https://itunes.apple.com/lookup", timeout=30,
-                                 params={"id": ids, "country": country})
-                r.raise_for_status()
-                return country, r.json().get("results") or []
-            except (requests.RequestException, ValueError) as e:
-                log(f"ratings lookup {country}: {e}", "WARN")
-                return country, None
 
-        with ThreadPoolExecutor(8) as pool:
-            fetched = pool.map(lookup, sorted(set(TERRITORY_ALPHA2.values())))
-            for country, app_results in fetched:
-                if app_results is None:
-                    continue
-                for res in app_results:
-                    app_id = str(res.get("trackId") or "")
-                    if app_id not in names:
+        def read(country):
+            return country, self._storefront_ratings(ids, country, stores)
+
+        with ThreadPoolExecutor(RATING_WORKERS) as pool:
+            for country, ratings in pool.map(read, sorted(set(TERRITORY_ALPHA2.values()))):
+                for app_id, store, plain, n, avg in ratings:
+                    if app_id not in titles:
                         continue
-                    n = res.get("userRatingCount") or 0
-                    avg = res.get("averageUserRating") or 0.0
-                    old = (counts.get(app_id) or {}).get(country)
-                    old_avg = avgs.get(app_id, {}).get(country, 0.0)
-                    high = (highs.get(app_id) or {}).get(country)
+                    if plain:
+                        plain_stores[app_id] = store
+                    key = self._rating_key(app_id, store)
+                    old = (counts.get(key) or {}).get(country)
+                    old_avg = avgs.get(key, {}).get(country, 0.0)
+                    high = (highs.get(key) or {}).get(country)
                     if old is None:
-                        counts.setdefault(app_id, {})[country] = n
-                        avgs.setdefault(app_id, {})[country] = avg
-                        highs.setdefault(app_id, {})[country] = [n, avg * n, 0]
+                        counts.setdefault(key, {})[country] = n
+                        avgs.setdefault(key, {})[country] = avg
+                        highs.setdefault(key, {})[country] = [n, avg * n, 0]
                         dirty = True
                         continue
                     if high is None:
                         high = [old, old_avg * old, 1]
-                        highs.setdefault(app_id, {})[country] = high
+                        highs.setdefault(key, {})[country] = high
                     if n == old:
                         if high[2]:
                             high[2] = 0
                             dirty = True
                         continue
-                    counts[app_id][country] = n
-                    avgs[app_id][country] = avg
+                    counts[key][country] = n
+                    avgs[key][country] = avg
                     dirty = True
                     if n < high[0]:
-                        log(f"ratings {names[app_id]} {country} "
+                        log(f"ratings {names[key]} {country} "
                             f"regressed {high[0]}→{n}; absorbing")
                         continue
                     delta = n - high[0]
                     terr = terr_of.get(country, "")
-                    pend = pend_all.get(app_id) or {}
+                    pend = pend_all.get(key) or {}
                     banked = pend.get(terr) or [0, 0]
                     consumed = min(delta, banked[0])
                     written_sum = (banked[1] if consumed == banked[0]
@@ -1495,20 +1699,20 @@ class StoreBot:
                         else:
                             pend.pop(terr, None)
                         if pend:
-                            pend_all[app_id] = pend
+                            pend_all[key] = pend
                         else:
-                            pend_all.pop(app_id, None)
+                            pend_all.pop(key, None)
                     stars_only = delta - consumed
                     if stars_only <= 0:
-                        highs[app_id][country] = [n, avg * n, 0]
+                        highs[key][country] = [n, avg * n, 0]
                     elif high[2]:
-                        log(f"ratings {names[app_id]} {country}: first read after "
+                        log(f"ratings {names[key]} {country}: first read after "
                             f"seed, holding {stars_only} new unconfirmed")
-                        highs[app_id][country] = [n, avg * n, 1]
+                        highs[key][country] = [n, avg * n, 1]
                     else:
                         new_sum = avg * n - high[1]
                         acc_avg = high[1] / high[0] if high[0] else old_avg
-                        hold = (holds.get(app_id) or {}).get(country)
+                        hold = (holds.get(key) or {}).get(country)
                         if hold:
                             hold["stars"] += stars_only
                             hold["sum_delta"] += new_sum
@@ -1522,7 +1726,7 @@ class StoreBot:
                                 star = new_sum - written_sum
                                 if abs(star - round(star)) <= 0.25 and 1 <= round(star) <= 5:
                                     guess = round(star)
-                            holds.setdefault(app_id, {})[country] = {
+                            holds.setdefault(key, {})[country] = {
                                 "stars": stars_only,
                                 "sum_delta": new_sum,
                                 "written_sum": written_sum,
@@ -1532,12 +1736,12 @@ class StoreBot:
                                 "star_guess": guess,
                                 "seen_at": time.time(),
                             }
-                        highs[app_id][country] = [n, avg * n, 0]
+                        highs[key][country] = [n, avg * n, 0]
         now = time.time()
-        for app_id, terr_holds in list(holds.items()):
-            name = names.get(app_id)
+        for key, terr_holds in list(holds.items()):
+            name = names.get(key)
             if name is None:
-                holds.pop(app_id, None)
+                holds.pop(key, None)
                 dirty = True
                 continue
             for country, hold in list(terr_holds.items()):
@@ -1555,21 +1759,21 @@ class StoreBot:
                     pings.append(line)
                 if stars == 1 and hold.get("star_guess"):
                     feed_entries.append(self._feed_rating(
-                        app_id, name, country, hold,
+                        key, name, country, hold,
                         f"{'⭐' * hold['star_guess']} {name} — rating only {flag}".strip()))
                 elif stars == 1:
                     feed_entries.append(self._feed_rating(
-                        app_id, name, country, hold,
+                        key, name, country, hold,
                         f"{name} — new rating, avg {hold['avg']:.1f} {flag}".strip()))
                 else:
                     feed_entries.append(self._feed_rating(
-                        app_id, name, country, hold,
+                        key, name, country, hold,
                         f"{name} — {stars} new ratings "
                         f"(avg {hold['acc_avg']:.1f}→{hold['avg']:.1f}) {flag}".strip()))
                 terr_holds.pop(country, None)
                 dirty = True
             if not terr_holds:
-                holds.pop(app_id, None)
+                holds.pop(key, None)
         if feed_entries:
             self._feed_emit(feed_entries)
         elif dirty or not getattr(self, "_feed_ratings_written", False):

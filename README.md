@@ -45,6 +45,14 @@ confirms it) so history never replays. Stars-only ratings now wait two review
 cycles plus five minutes; a written review that surfaces in that window
 cancels one pending rating instead of arriving after it.
 
+**Platforms**: every review and rating says where it was left. The lookup is
+asked for each store on its own: the iPhone and the iPad share one pool of
+stars (`ios`), the Mac and Apple TV have their own (`mac`, `tv`), and an app's
+total adds them up. App Store Connect names no platform on a review but lists
+the reviews of each version, and a version is of one platform, so storebot asks
+an app's versions from the newest back until one claims it. An empty platform
+means none did; a missing one is asked again at the next poll.
+
 **No doubles**: sales are collapsed by App Store transaction id, a review
 by its App Store Connect id and by its content (so a review Apple re-imports
 under a new id after an app transfer is still written once), an app
@@ -65,7 +73,7 @@ it as something that needs the founder. `/coverage` runs it on demand.
 
 **Activity feed**: writes `~/.local/state/storebot/feed.json` (mode 600) and a
 60-second `feed.alive` heartbeat for Libra and rc-tui: accepted sales, reviews,
-rating-only events, every app's star rating and the coverage list. On first creation it seeds all
+rating-only events, every app's star rating (in all and by platform) and the coverage list. On first creation it seeds all
 available written reviews, one all-time rating total per app, 14 days of paid
 App Store sales rows as `backfilled` history. Stars-only ratings are aggregate storefront counts, not
 individual Apple events, so they appear as an app total. rc-tui reads this file
