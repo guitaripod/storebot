@@ -115,7 +115,6 @@ CURRENCY_SYMBOLS = {
 
 MONEY_EVENT_TYPES = {"INITIAL_PURCHASE", "RENEWAL", "NON_RENEWING_PURCHASE"}
 
-RATING_COUNTRIES = 25
 RATING_WORKERS = 8
 RATING_STORE_SECONDS = 2 * 3600
 RATING_STORES = {"mac": "desktopSoftware", "tv": "tvSoftware"}
@@ -771,8 +770,7 @@ class StoreBot:
     @staticmethod
     def _rating_total(rows):
         """Storefront rows (country, ratings, average) as one rating: how many,
-        their weighted average and the most rated storefronts first (at most
-        RATING_COUNTRIES)."""
+        their weighted average and every storefront, the most rated first."""
         merged = {}
         for country, n, avg in rows:
             count, stars = merged.get(country, (0, 0.0))
@@ -784,7 +782,7 @@ class StoreBot:
             "average": round(sum(stars for _, stars in merged.values()) / total, 2),
             "countries": [
                 {"country": country, "count": n, "average": round(stars / n, 2)}
-                for country, (n, stars) in ranked[:RATING_COUNTRIES]
+                for country, (n, stars) in ranked
             ],
         }
 

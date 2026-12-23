@@ -128,6 +128,13 @@ class Platforms(unittest.TestCase):
         self.bot._feed_place()
         self.assertEqual(self.asked, [])
 
+    def test_every_storefront_that_rated_an_app_is_named_and_they_add_up(self):
+        rows = [(f"{chr(65 + n // 26)}{chr(65 + n % 26)}", n + 1, 4.0) for n in range(60)]
+        total = self.bot._rating_total(rows)
+        self.assertEqual(len(total["countries"]), 60)
+        self.assertEqual(sum(row["count"] for row in total["countries"]), total["count"])
+        self.assertEqual(total["countries"][0]["count"], 60)
+
     def test_a_review_waits_for_the_next_poll_when_this_one_read_its_share(self):
         self.versions["1"] = [("mac-2", "MAC_OS", "2026-12-01T00:00:00Z"), ("ios-1", "IOS", "2026-10-01T00:00:00Z")]
         self.reviews = {"ios-1": ["r1"]}
