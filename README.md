@@ -45,6 +45,17 @@ confirms it) so history never replays. Stars-only ratings now wait two review
 cycles plus five minutes; a written review that surfaces in that window
 cancels one pending rating instead of arriving after it.
 
+**Changed ratings**: a review keeps its id and date when its author edits it, so
+every poll brings the stars and words in the feed up to date and notes other
+stars as a change. A rating without words is only a count and an average, so an
+average that moves while the count stands still is one that was changed; it is
+noted once it has read the same for two review cycles plus five minutes (a day
+when it only goes back to the value just left, which a stale cache serves too).
+The stars before and after are named when one answer fits the average. A review
+and the average it moved are one change, whichever arrives first. They go into
+the feed as `changes` (`from`, `to`, `by`, `at`; `exact` is false when the change
+is from before storebot was looking), and Libra lists them under Changed.
+
 **Platforms**: every review and rating says where it was left. The lookup is
 asked for each store on its own: the iPhone and the iPad share one pool of
 stars (`ios`), the Mac and Apple TV have their own (`mac`, `tv`), and an app's

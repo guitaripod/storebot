@@ -104,6 +104,11 @@ FEED_MAX = 500
 FEED_SEEN_SECONDS = 90 * 24 * 3600
 FEED_SEEN_MAX = 5000
 FEED_VERSION = 1
+CHANGES_MAX = 500
+CHANGE_MATCH_SECONDS = 3 * 24 * 3600
+CHANGE_REVERT_SECONDS = 24 * 3600
+CHANGE_GONE_SECONDS = 3 * 24 * 3600
+CHANGE_EXACT_SECONDS = 6 * 3600
 
 CURRENCY_SYMBOLS = {
     "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "CNY": "¥", "KRW": "₩",
@@ -738,6 +743,7 @@ class StoreBot:
             "written_at": int(time.time() * 1000),
             "entries": self._feed_entries[:FEED_MAX],
             "ratings": self._ratings_summary(),
+            "changes": list(self.state.get("rating_changes") or []),
             "unwired": list(self.state.get("coverage_unwired") or []),
         }
         try:
@@ -900,6 +906,281 @@ class StoreBot:
                 "transaction_id": str(event.get("transaction_id") or ""),
             },
         }
+
+    def _change_note(self, change):
+        """Keeps one changed rating for the feed, the newest first, in place of
+        what was known under its id."""
+        kept = [old for old in self.state.get("rating_changes") or [] if old["id"] != change["id"]]
+        self.state["rating_changes"] = sorted(
+            [change] + kept, key=lambda row: (-row["at"], row["id"]))[:CHANGES_MAX]
+
+    def _change_drop(self, change_id):
+        self.state["rating_changes"] = [
+            old for old in self.state.get("rating_changes") or [] if old["id"] != change_id]
+
+    def _change_of_review(self, app_id, store, name, country, review_id, was, stars, exact, replaced=None):
+        """Notes that a written review's stars went from `was` to `stars`. A
+        review changed before, under this id or the one it `replaced`, keeps the
+        stars it began with, and one back at those is no longer a change."""
+        change_id = f"change:{review_id}"
+        for old in list(self.state.get("rating_changes") or []):
+            if old["id"] in (change_id, f"change:{replaced}"):
+                was = old["from"]
+                exact = exact and old["exact"]
+                self._change_drop(old["id"])
+        if was == stars:
+            return
+        self._change_note({
+            "id": change_id,
+            "kind": "review",
+            "review": f"review:{review_id}",
+            "at": int(time.time() * 1000),
+            "exact": bool(exact),
+            "app": name,
+            "app_id": str(app_id),
+            "platform": store or "",
+            "country": self._feed_country(country),
+            "from": was,
+            "to": stars,
+            "by": stars - was,
+        })
+
+    def _change_unwritten(self, key, country, fits):
+        """The newest change of a rating without words in one storefront that
+        `fits`, noted within CHANGE_MATCH_SECONDS, or None."""
+        app_id, store = self._rating_place(key)
+        since = (time.time() - CHANGE_MATCH_SECONDS) * 1000
+        for change in self.state.get("rating_changes") or []:
+            if (change["kind"] == "rating" and change["app_id"] == app_id and change["platform"] == store
+                    and change["country"] == self._feed_country(country) and change["at"] >= since and fits(change)):
+                return change
+        return None
+
+    def _change_told(self, key, country, by):
+        """Tells the storefront counts that a written review moved by `by`
+        stars, so the same move seen in the average is not a second change: one
+        already noted is dropped, one still to come is expected."""
+        same = self._change_unwritten(key, country, lambda change: change["by"] == by)
+        if same:
+            self._change_drop(same["id"])
+            return
+        watch = self.state.setdefault("rating_moves", {}).setdefault(key, {}).setdefault(country, {})
+        told = watch.get("told") or {"by": 0}
+        watch["told"] = {"by": told["by"] + by, "at": time.time()}
+
+    def _follow_edits(self, app_id, name, reviews):
+        """Brings each review in the feed up to what its author has made of it.
+        Apple keeps a review's id and date when its author edits it, so only the
+        stars and words tell, and other stars are noted as a change."""
+        read = self.state.setdefault("reviews_read", {})
+        now = time.time()
+        exact = now - float(read.get(app_id) or 0) <= CHANGE_EXACT_SECONDS
+        read[app_id] = now
+        live = {f"review:{review.get('id')}": review.get("attributes") or {} for review in reviews}
+        changed = False
+        for entry in self._feed_entries:
+            attrs = live.get(str(entry.get("id")))
+            review = entry.get("review")
+            if attrs is None or not isinstance(review, dict):
+                continue
+            words = {
+                "stars": int(attrs.get("rating") or 1),
+                "title": self._feed_one_line(attrs.get("title"), 200),
+                "body": self._feed_clean(attrs.get("body"), 2000),
+            }
+            if all(review.get(field) == value for field, value in words.items()):
+                continue
+            was = int(review.get("stars") or 0)
+            review.update(words)
+            entry["text"] = self._feed_one_line(self._review_line(name, attrs))
+            changed = True
+            if not was or was == words["stars"]:
+                continue
+            store = entry.get("platform") or self._plain_store(app_id)
+            country = str(entry.get("country") or "").lower()
+            self._change_of_review(app_id, entry.get("platform"), name, country,
+                                   str(entry["id"]).partition(":")[2], was, words["stars"], exact)
+            self._change_told(self._rating_key(app_id, store), country, words["stars"] - was)
+            log(f"review changed: {name} {country} {was}→{words['stars']}")
+        if changed:
+            self._feed_write()
+        return changed
+
+    def _review_replaced(self, app_id, store, attrs, reviews):
+        """The feed's entry for the review this one was written in place of: by
+        the same author in the same storefront, and gone from App Store Connect."""
+        if len(reviews) >= 200:
+            return None
+        live = {f"review:{review.get('id')}" for review in reviews}
+        author = self._feed_one_line(attrs.get("reviewerNickname"), 80)
+        country = self._feed_country(attrs.get("territory"))
+        for entry in self._feed_entries:
+            review = entry.get("review")
+            if (author and isinstance(review, dict) and entry.get("id") not in live
+                    and entry.get("app_id") == str(app_id) and entry.get("country") == country
+                    and review.get("author") == author
+                    and (store is None or entry.get("platform") in (None, "", store))):
+                return entry
+        return None
+
+    def _review_moved(self, app_id, store, name, attrs, review_id, reviews):
+        """True when a new written review is no new rating but another one
+        changed: a review its author wrote again, or a rating without words that
+        moved to these stars in the counts before the words arrived."""
+        stars = int(attrs.get("rating") or 1)
+        country = self._feed_country(attrs.get("territory")).lower()
+        key = self._rating_key(app_id, store)
+        old = self._review_replaced(app_id, store, attrs, reviews)
+        if old:
+            was = int(old["review"].get("stars") or stars)
+            self._feed_entries.remove(old)
+            self._change_of_review(app_id, store, name, country, review_id, was, stars, True,
+                                   replaced=str(old["id"]).partition(":")[2])
+            if was != stars:
+                self._change_told(key, country, stars - was)
+            return True
+        moved = self._change_unwritten(
+            key, country,
+            lambda change: change["to"] == stars or (change["to"] is None and 1 <= stars - change["by"] <= 5))
+        if not moved:
+            return False
+        self._change_drop(moved["id"])
+        self._change_of_review(app_id, store, name, country, review_id, stars - moved["by"], stars, moved["exact"])
+        return True
+
+    @staticmethod
+    def _stars_moved(count, total, by):
+        """What one of `count` ratings that add up to `total` went from and to
+        when the sum moved by `by`, or (None, None) when more than one answer
+        fits the others being one to five stars each."""
+        others = count - 1
+        fits = [
+            was for was in range(1, 6)
+            if 1 <= was + by <= 5 and others <= round(total) - was <= 5 * others
+        ]
+        return (fits[0], fits[0] + by) if len(fits) == 1 else (None, None)
+
+    def _follow_stars(self, key, name, country, n, avg, hold_seconds):
+        """Watches one storefront's star sum while its count stands still, which
+        is how a rating without words that was changed shows. A sum counts as
+        moved once it has read the same for `hold_seconds`, or for
+        CHANGE_REVERT_SECONDS when it is the one just left, which a stale cache
+        serves too. A count that was gone for long and returns is someone else's
+        rating. True when there is something to save."""
+        high = self.state["rating_highs"][key][country]
+        count, accepted, provisional = high
+        if provisional or not count:
+            return False
+        watch = self.state.setdefault("rating_moves", {}).setdefault(key, {}).setdefault(country, {})
+        now = time.time()
+        total = avg * n
+        if n < count:
+            for field in ("sum", "since"):
+                watch.pop(field, None)
+            fresh = "gone" not in watch
+            watch.setdefault("gone", now)
+            return fresh
+        gone = watch.pop("gone", None)
+        before = watch.get("before") or {}
+
+        def needed(moved):
+            back = before and now - before["at"] < 7 * 24 * 3600 and not round(before["sum"] - moved)
+            return CHANGE_REVERT_SECONDS if back else hold_seconds
+
+        if n > count:
+            moved = watch.get("sum")
+            if moved is not None and needed(moved) == hold_seconds:
+                self._accept_stars(key, name, country, moved, watch)
+            for field in ("sum", "since"):
+                watch.pop(field, None)
+            watch["steady"] = now
+            return True
+        if not round(total - accepted):
+            for field in ("sum", "since"):
+                watch.pop(field, None)
+            watch["steady"] = now
+            return False
+        if gone and now - gone > CHANGE_GONE_SECONDS:
+            high[1] = total
+            watch["steady"] = now
+            return True
+        if "sum" not in watch or round(watch["sum"] - total):
+            watch.update(sum=total, since=now)
+            return True
+        if now - watch["since"] < needed(total):
+            return False
+        self._accept_stars(key, name, country, total, watch)
+        return True
+
+    def _accept_stars(self, key, name, country, total, watch):
+        """Takes a storefront's moved star sum as read and notes the change,
+        unless a written review accounts for it."""
+        now = time.time()
+        high = self.state["rating_highs"][key][country]
+        count, accepted, _ = high
+        since = watch.pop("since", now)
+        exact = since - float(watch.get("steady") or 0) <= CHANGE_EXACT_SECONDS
+        watch.pop("sum", None)
+        watch.update(before={"sum": accepted, "at": now}, steady=now)
+        high[1] = total
+        told = watch.pop("told", None)
+        if told and now - told["at"] < CHANGE_MATCH_SECONDS:
+            accepted += told["by"]
+        by = round(total - accepted)
+        if not by or self._credit_written(key, name, country, by, exact):
+            return
+        was, stars = self._stars_moved(count, accepted, by)
+        app_id, store = self._rating_place(key)
+        self._change_note({
+            "id": f"change:{key}:{country}:{int(since)}",
+            "kind": "rating",
+            "at": int(since * 1000),
+            "exact": exact,
+            "app": name,
+            "app_id": app_id,
+            "platform": store,
+            "country": self._feed_country(country),
+            "from": was,
+            "to": stars,
+            "by": by,
+            "count": count,
+            "average_before": round(accepted / count, 2),
+            "average": round(total / count, 2),
+        })
+        log(f"rating changed: {name} {country} by {by:+d}, average {accepted / count:.2f}→{total / count:.2f}")
+
+    def _credit_written(self, key, name, country, by, exact):
+        """True when the move came with words: a written review still waiting to
+        be counted, from someone who had already left stars, which moves the sum
+        and never the count. It is noted as that review's change."""
+        app_id, store = self._rating_place(key)
+        territory = {alpha: code for code, alpha in TERRITORY_ALPHA2.items()}.get(country, "")
+        banks = self.state.get("review_pending") or {}
+        banked = (banks.get(key) or {}).get(territory)
+        if not banked:
+            return False
+        since = (time.time() - CHANGE_MATCH_SECONDS) * 1000
+        for entry in self._feed_entries:
+            review = entry.get("review")
+            if (not isinstance(review, dict) or entry.get("app_id") != app_id
+                    or entry.get("country") != self._feed_country(country)
+                    or entry.get("platform") not in (None, "", store)
+                    or int(entry.get("received_at") or 0) < since):
+                continue
+            stars = int(review.get("stars") or 0)
+            if not 1 <= stars - by <= 5:
+                continue
+            left = [banked[0] - 1, max(0, banked[1] - stars)]
+            if left[0] > 0:
+                banks[key][territory] = left
+            else:
+                banks[key].pop(territory)
+                if not banks[key]:
+                    banks.pop(key)
+            self._change_of_review(app_id, store, name, country,
+                                   str(entry["id"]).partition(":")[2], stars - by, stars, exact)
+            return True
+        return False
 
     @staticmethod
     def _answered(review):
@@ -1431,6 +1712,7 @@ class StoreBot:
                 continue
             reviews = self._unique_reviews(data.get("data") or [])
             self._feed_mark_answered(reviews)
+            dirty = self._follow_edits(app_id, name, reviews) or dirty
             first_poll = app_id not in seen
             if seed_needed or history_needed:
                 for rv in reviews:
@@ -1464,6 +1746,11 @@ class StoreBot:
                 attrs = rv["attributes"]
                 store = self._review_store(
                     app_id, rv.get("id"), self._feed_iso_ms(attrs.get("createdDate")), now)
+                line = self._review_line(name, attrs)
+                if self._review_moved(app_id, store, name, attrs, rv.get("id"), reviews):
+                    feed_entries.append(self._feed_review(
+                        app_id, rv.get("id"), name, attrs, line, answered=self._answered(rv), store=store))
+                    continue
                 key = self._rating_key(app_id, store)
                 pend = pending.setdefault(key, {})
                 terr = (attrs.get("territory") or "").upper()
@@ -1480,7 +1767,6 @@ class StoreBot:
                     if not holds.get(key):
                         holds.pop(key, None)
                     dirty = True
-                line = self._review_line(name, attrs)
                 pings.append(line)
                 feed_entries.append(self._feed_review(
                     app_id, rv.get("id"), name, attrs, line, answered=self._answered(rv), store=store))
@@ -1610,9 +1896,9 @@ class StoreBot:
         once. The lookup's count wobbles — stale CDN caches and Apple
         re-tallies can read lower than moments before — so the baseline is
         the highest count ever accepted: only a count above it is a new
-        rating, a regression is absorbed and logged. A rating Apple removes
-        and replaces within the same watermark therefore goes unpinged; that
-        is the price of never double-pinging a wobble. When exactly one
+        rating, a regression is absorbed and logged. A sum
+        that moves while the count stands still is a rating someone changed
+        (_follow_stars). When exactly one
         stars-only rating is new, the accepted and new storefront sums solve
         for its star value; otherwise the ping carries the count and the
         average move. First observation of a storefront baselines silently.
@@ -1671,7 +1957,11 @@ class StoreBot:
                     if high is None:
                         high = [old, old_avg * old, 1]
                         highs.setdefault(key, {})[country] = high
+                    dirty = self._follow_stars(key, names[key], country, n, avg, hold_seconds) or dirty
                     if n == old:
+                        if avg != old_avg:
+                            avgs.setdefault(key, {})[country] = avg
+                            dirty = True
                         if high[2]:
                             high[2] = 0
                             dirty = True
