@@ -1,5 +1,6 @@
 """The platform of every rating and review, against a mocked lookup and App Store Connect."""
 
+import json
 import sys
 import tempfile
 import time
@@ -48,6 +49,7 @@ class Platforms(unittest.TestCase):
             "apps": [{"id": app_id, "attributes": {"name": f"App {app_id}"}} for app_id in PLAIN],
         }
         self.bot._lookup = lambda ids, country, entity=None: answer(self.stores[entity])
+        self.bot._page_stars = lambda app_id, store, country: None
         self.versions = {}
         self.reviews = {}
         self.asked = []
@@ -63,15 +65,9 @@ class Platforms(unittest.TestCase):
             ]}
         return {"data": [{"id": review} for review in self.reviews.get(parts[3], [])]}
 
-    def sweep(self, wait=0.0):
-        self.bot._last_store_sweep = 0.0
+    def sweep(self):
+        self.bot._last_store_sweep = {}
         self.bot._sweep_ratings()
-        for held in self.bot.state["rating_holds"].values():
-            for hold in held.values():
-                hold["seen_at"] -= wait
-        if wait:
-            self.bot._last_store_sweep = 0.0
-            self.bot._sweep_ratings()
 
     def ratings(self):
         return [entry for entry in self.bot._feed_entries if entry["kind"] == "rating"]
@@ -90,7 +86,7 @@ class Platforms(unittest.TestCase):
         self.sweep()
         self.stores["desktopSoftware"]["1"] = {"userRatingCount": 2, "averageUserRating": 4.5}
         self.stores[None]["2"] = {"kind": "software", "userRatingCount": 8, "averageUserRating": 4.125}
-        self.sweep(wait=7200)
+        self.sweep()
         told = {entry["id"]: (entry["app_id"], entry["platform"], entry["rating"]["stars"]) for entry in self.ratings()}
         self.assertEqual(told, {"rating:1:mac:us:2": ("1", "mac", 4), "rating:2:us:8": ("2", "ios", 5)})
 
@@ -99,11 +95,24 @@ class Platforms(unittest.TestCase):
         self.sweep()
         self.assertNotIn("1:mac", self.bot.state["rating_counts"])
 
-    def test_the_other_stores_are_read_every_two_hours(self):
-        self.bot._sweep_ratings()
-        self.stores["desktopSoftware"]["1"] = {"userRatingCount": 9, "averageUserRating": 5.0}
-        self.bot._sweep_ratings()
-        self.assertEqual(self.bot.state["rating_counts"]["1:mac"], {"us": 1})
+    def test_the_other_stores_take_turns(self):
+        asked = []
+        self.bot._lookup = lambda ids, country, entity=None: asked.append(entity) or answer(self.stores[entity])
+        for _ in range(3):
+            self.bot._sweep_ratings()
+        self.assertEqual(asked, [None, "desktopSoftware", None, "tvSoftware", None])
+
+    def test_no_address_is_asked_for_twice(self):
+        asked = []
+
+        def get(url, timeout, params):
+            asked.append(json.dumps(params))
+            return mock.Mock(json=lambda: {"results": []})
+
+        with mock.patch.object(storebot.requests, "get", get):
+            storebot.StoreBot._lookup("1", "us")
+            storebot.StoreBot._lookup("1", "us")
+        self.assertEqual(len(set(asked)), 2)
 
     def test_a_review_is_placed_by_the_version_that_lists_it(self):
         self.versions["1"] = [
@@ -155,7 +164,7 @@ class Platforms(unittest.TestCase):
         self.bot.asc_get = lambda path: (
             {"data": [review] if "/apps/1/" in path else []} if "sort=-createdDate" in path else answers(path))
         self.stores["desktopSoftware"]["1"] = {"userRatingCount": 2, "averageUserRating": 4.5}
-        self.bot._last_store_sweep = 0.0
+        self.bot._last_store_sweep = {}
         self.bot._tick_reviews()
         self.assertEqual([entry["platform"] for entry in self.bot._feed_entries], ["mac"])
         self.assertEqual(self.bot.state["rating_holds"], {})

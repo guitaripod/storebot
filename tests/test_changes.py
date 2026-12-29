@@ -38,6 +38,8 @@ class Changes(unittest.TestCase):
         self.stars = [3, 5]
         self.reviews = []
         self.bot._lookup = self.lookup
+        self.page = None
+        self.bot._page_stars = lambda app_id, store, country: self.page
         self.bot.asc_get = self.asc
 
     def lookup(self, ids, country, entity=None):
@@ -60,7 +62,7 @@ class Changes(unittest.TestCase):
     def poll(self, times=1):
         for _ in range(times):
             self.now += 1801
-            self.bot._last_store_sweep = 0.0
+            self.bot._last_store_sweep = {}
             self.bot._tick_reviews()
 
     def changes(self):
@@ -213,6 +215,96 @@ class Changes(unittest.TestCase):
         self.poll()
         self.assertEqual(self.changes(), [("review", 3, 5, 2, True)])
         self.assertEqual(self.bot.state["review_pending"], {})
+
+    def show(self, *stars):
+        self.stars = list(stars)
+        self.page = [self.stars.count(star) for star in (5, 4, 3, 2, 1)]
+
+    def test_a_new_rating_is_in_the_feed_as_soon_as_it_is_in_the_total(self):
+        self.poll(2)
+        self.stars = [3, 5, 5]
+        self.poll()
+        feed = json.loads(storebot.FEED_FILE.read_text())
+        self.assertEqual(feed["ratings"]["1"]["count"], 3)
+        self.assertEqual([entry["rating"]["stars"] for entry in feed["entries"]], [5])
+        self.poll(5)
+        self.assertEqual(self.told(), [5])
+
+    def test_several_new_ratings_are_told_one_by_one_by_the_page(self):
+        self.show(3, 5)
+        self.poll(2)
+        self.show(3, 5, 5, 1, 4)
+        self.poll()
+        self.assertEqual(sorted(self.told()), [1, 4, 5])
+        self.poll(3)
+        self.assertEqual(len(self.told()), 3)
+
+    def test_a_page_that_lags_the_lookup_is_not_believed(self):
+        self.show(3, 5)
+        self.poll(2)
+        self.stars = [3, 5, 5, 1]
+        self.poll()
+        self.assertEqual(self.told(), [None])
+
+    def test_a_change_the_page_shows_too_is_told_at_once_with_its_stars(self):
+        self.show(1, 2, 3, 4, 5, 5, 5)
+        self.poll(2)
+        self.show(1, 4, 3, 4, 5, 5, 5)
+        self.poll()
+        self.assertEqual(self.changes(), [("rating", 2, 4, 2, True)])
+        self.poll(5)
+        self.assertEqual(len(self.changes()), 1)
+
+    def test_a_sum_just_left_waits_even_when_the_page_shows_it(self):
+        self.show(3, 5)
+        self.poll(2)
+        self.show(5, 5)
+        self.poll()
+        self.show(3, 5)
+        self.poll(3)
+        self.assertEqual(len(self.changes()), 1)
+
+    def test_words_take_the_place_of_the_rating_told_before_them(self):
+        self.now = storebot.datetime(2026, 12, 11, tzinfo=storebot.timezone.utc).timestamp()
+        self.poll(2)
+        self.stars = [3, 5, 4]
+        self.poll()
+        self.assertEqual(self.told(), [4])
+        self.reviews = [("r1", 4, "Good", "Ann")]
+        self.poll()
+        self.assertEqual([entry["id"] for entry in self.bot._feed_entries], ["review:r1"])
+        self.assertEqual(self.bot.state["review_pending"], {})
+        self.stars = [3, 5, 4, 5]
+        self.poll()
+        self.assertEqual(self.told(), [5])
+
+    def test_words_written_after_a_rating_was_told_are_someone_elses(self):
+        self.now = storebot.datetime(2026, 12, 8, tzinfo=storebot.timezone.utc).timestamp()
+        self.poll(2)
+        self.stars = [3, 5, 4]
+        self.poll()
+        self.now += 2 * DAY
+        self.reviews = [("r1", 4, "Good", "Ann")]
+        self.poll()
+        self.assertEqual(sorted(entry["kind"] for entry in self.bot._feed_entries), ["rating", "review"])
+
+    def test_words_never_counted_do_not_swallow_a_later_rating(self):
+        self.poll(2)
+        self.reviews = [("r1", 4, "Good", "Ann")]
+        self.poll()
+        self.now += 4 * DAY
+        self.stars = [3, 5, 5]
+        self.poll()
+        self.assertEqual(self.told(), [5])
+
+    def test_a_rating_held_by_an_older_storebot_is_told(self):
+        self.poll(2)
+        self.bot.state["rating_holds"] = {"1": {"us": {
+            "stars": 1, "sum_delta": 5, "written_sum": 0, "n": 2, "avg": 4.0, "acc_avg": 3.0,
+            "star_guess": 5, "seen_at": self.now - 60}}}
+        self.poll()
+        self.assertEqual(self.told(), [5])
+        self.assertEqual(self.bot.state["rating_holds"], {})
 
 
 if __name__ == "__main__":

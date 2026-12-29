@@ -32,26 +32,32 @@ daily) and keyed by short app name, so "Flaccy – Lossless FLAC Player" and
 paid downloads, and in-app purchases of any app whose notifications do not
 reach the ledger.
 
-**App reviews**: App Store Connect customerReviews polled every 30 min; every
-new written review goes into the feed (any star level). Stars-only ratings are invisible
-there, so the same tick also diffs per-storefront rating counts (public
-iTunes lookup — the ASC API exposes none) and writes the remainder, with the
-star count inferred from the storefront average when exactly one new rating
-landed. First run baselines silently — history never replays. The lookup's
-count wobbles (stale caches, Apple re-tallies), so counts are diffed against
-a high-water baseline: a lower read is absorbed and logged, never written twice.
-On upgrade from a pre-watermark state, each watermark seeds provisionally:
-the first read above the old count is held one sweep (unchanged read
-confirms it) so history never replays. Stars-only ratings now wait two review
-cycles plus five minutes; a written review that surfaces in that window
-cancels one pending rating instead of arriving after it.
+**App reviews**: App Store Connect customerReviews polled every 10 min; every
+new written review goes into the feed (any star level). Apple lists one a day
+or more after it was written (27 to 37 hours for the nine of autumn 2026), and
+nothing here can shorten that. Stars-only ratings are invisible there, so the
+same tick also diffs per-storefront rating counts (public iTunes lookup, the
+ASC API exposes none) and writes the remainder in the same moment the total
+rises. Apple's cache keeps each lookup address for a day, so every request
+carries a number of its own; without it a rating showed up to a day late. The
+stars come from the ratings of each star on the app's own store page when it
+agrees with the lookup, so several new ratings at once are told one by one;
+otherwise from the storefront average when exactly one is new. First run
+baselines silently, so history never replays. The lookup's count can still
+wobble (Apple re-tallies), so counts are diffed against a high-water baseline:
+a lower read is absorbed and logged, never written twice. On upgrade from a
+pre-watermark state, each watermark seeds provisionally: the first read above
+the old count is held one sweep. A written review whose rating was already told
+takes its place in the feed, and one the counts have not caught up with uses up
+the next new rating of its storefront for three days, never longer.
 
 **Changed ratings**: a review keeps its id and date when its author edits it, so
 every poll brings the stars and words in the feed up to date and notes other
 stars as a change. A rating without words is only a count and an average, so an
 average that moves while the count stands still is one that was changed; it is
-noted once it has read the same for two review cycles plus five minutes (a day
-when it only goes back to the value just left, which a stale cache serves too).
+noted at once when the app's store page shows the same stars, else once it has
+read the same for an hour (a day when it only goes back to the value just left,
+which a stale cache serves too).
 The stars before and after are named when one answer fits the average. A review
 and the average it moved are one change, whichever arrives first. They go into
 the feed as `changes` (`from`, `to`, `by`, `at`; `exact` is false when the change
@@ -59,8 +65,8 @@ is from before storebot was looking), and Libra lists them under Changed.
 
 **Platforms**: every review and rating says where it was left. The lookup is
 asked for each store on its own: the iPhone and the iPad share one pool of
-stars (`ios`), the Mac and Apple TV have their own (`mac`, `tv`), and an app's
-total adds them up. App Store Connect names no platform on a review but lists
+stars (`ios`), the Mac and Apple TV have their own (`mac`, `tv`), read in turn
+so each comes up every 20 minutes, and an app's total adds them up. App Store Connect names no platform on a review but lists
 the reviews of each version, and a version is of one platform, so storebot asks
 an app's versions from the newest back until one claims it. An empty platform
 means none did; a missing one is asked again at the next poll.
