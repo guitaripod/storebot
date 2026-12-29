@@ -42,7 +42,7 @@ Config (both files parsed by the bot itself; sourceable `export KEY=value` and
 plain KEY=value lines accepted):
   ~/.config/storebot/secrets.env   STOREBOT_TOKEN, STOREBOT_CHAT_IDS,
                                    STOREBOT_DIGEST_HOUR (default 9, App Store check hour),
-                                   STOREBOT_SALES_SECONDS (default 300),
+                                   STOREBOT_SALES_SECONDS (default 1800),
                                    STOREBOT_REVIEW_SECONDS (default 1800),
                                    STOREBOT_LEDGER_URL (Midgar ledger, e.g. https://api.midgarcorp.cc/v1/ledger),
                                    STOREBOT_LEDGER_SECRET (the ledger's events secret),
@@ -216,9 +216,9 @@ def load_config():
     except ValueError:
         cfg["STOREBOT_DIGEST_HOUR"] = 9
     try:
-        cfg["STOREBOT_SALES_SECONDS"] = int(cfg.get("STOREBOT_SALES_SECONDS", "300"))
+        cfg["STOREBOT_SALES_SECONDS"] = int(cfg.get("STOREBOT_SALES_SECONDS", "1800"))
     except ValueError:
-        cfg["STOREBOT_SALES_SECONDS"] = 300
+        cfg["STOREBOT_SALES_SECONDS"] = 1800
     try:
         cfg["STOREBOT_REVIEW_SECONDS"] = int(cfg.get("STOREBOT_REVIEW_SECONDS", "1800"))
     except ValueError:

@@ -8,7 +8,8 @@ Telegram on its own: Libra is the business tracker. Its bot token still carries
 `libra watch`'s moments (`storebot.py --send`) and rounds' sanctioned watches.
 
 **Live sales** — every App Store record sends its Server Notifications to the
-Midgar ledger, which queues each sale; storebot drains the queue every 300 s
+Midgar ledger, which queues each sale; storebot drains the queue every 30
+minutes (Libra tells a sale itself, seconds after it, so nobody waits for this)
 and writes per-sale detail into the feed: product, price, buyer's country, plus
 tags:
 
